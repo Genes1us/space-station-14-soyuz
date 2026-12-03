@@ -1,3 +1,4 @@
+using Content.Shared.Localizations; // DS14-Soyuz
 using Robust.Shared.Audio;
 using Robust.Shared.Prototypes;
 using Robust.Shared.Utility;
@@ -20,4 +21,9 @@ public sealed partial class WeatherPrototype : IPrototype
     /// </summary>
     [ViewVariables(VVAccess.ReadWrite), DataField("sound")]
     public SoundSpecifier? Sound;
+
+    // DS14-Soyuz-start
+    [ViewVariables(VVAccess.ReadWrite), DataField("announce")]
+    public LocId? Announce;
+    // DS14-Soyuz-end
 }

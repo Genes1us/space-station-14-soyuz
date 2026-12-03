@@ -1,3 +1,4 @@
+using Content.Shared.DeadSpace._Soyuz.AutoChangeWeather;
 using Content.Shared.Light.Components;
 using Content.Shared.Light.EntitySystems;
 using Content.Shared.Maps;
@@ -188,6 +189,11 @@ public abstract class SharedWeatherSystem : EntitySystem
 
         if (proto != null)
             StartWeather(mapUid.Value, weatherComp, proto, endTime);
+
+        // DS14-Soyuz-start
+        var ev = new WeatherChangedEvent(mapUid.Value, proto);
+        RaiseLocalEvent(mapUid.Value, ev);
+        // DS14-Soyuz-end
     }
 
     /// <summary>
