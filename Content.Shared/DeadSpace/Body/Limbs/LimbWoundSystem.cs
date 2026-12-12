@@ -1280,7 +1280,7 @@ public sealed partial class LimbWoundSystem : EntitySystem
         }
 
         // DS14-Soyuz-start
-        var militiaEv = new MilitiaOperationProjectileHitEvent(ent.Owner, args.Shooter, args.Weapon, args.Damage);
+        var militiaEv = new MilitiaOperationProjectileHitEvent(ent.Owner, args.Shooter, ent.Comp.Weapon, args.Damage);
         RaiseLocalEvent(args.Target, ref militiaEv);
         // DS14-Soyuz-end
     }
