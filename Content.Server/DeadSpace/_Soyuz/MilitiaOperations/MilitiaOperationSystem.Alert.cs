@@ -6,6 +6,7 @@ using Content.Shared.Projectiles;
 using Content.Shared.Weapons.Hitscan.Components;
 using Content.Shared.Weapons.Hitscan.Events;
 using Content.Shared.Weapons.Ranged.Events;
+using Content.Shared.DeadSpace._Soyuz.MilitiaOperations;
 using Microsoft.Extensions.ObjectPool;
 using Robust.Shared.Map;
 using Robust.Shared.Utility;
