@@ -74,7 +74,7 @@ public sealed partial class AutoMapVoteSystem : EntitySystem
 
         SubscribeLocalEvent<GameRunLevelChangedEvent>(OnGameRunLevelChanged);
 
-        Subs.CVar(_config, CCVars.VoteAutoMapEnabled, OnEnabledChanged);
+        Subs.CVar(_config, CCVars.VoteAutoMapEnabled, OnEnabledChanged, true);
         Subs.CVar(_config, CCVars.VoteAutoMapSmallMaxPlayers, value => UpdateCategoryMaxPlayers(AutoMapVoteCategory.Small, value), true);
         Subs.CVar(_config, CCVars.VoteAutoMapMediumMaxPlayers, value => UpdateCategoryMaxPlayers(AutoMapVoteCategory.Medium, value), true);
         Subs.CVar(_config, CCVars.VoteAutoMapLargeMaxPlayers, value => UpdateCategoryMaxPlayers(AutoMapVoteCategory.Large, value), true);

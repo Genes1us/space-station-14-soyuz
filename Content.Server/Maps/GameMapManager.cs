@@ -46,7 +46,7 @@ public sealed partial class GameMapManager : IGameMapManager
 
     public void Initialize()
     {
-        _log = Logger.GetSawmill("mapsel");
+        _log ??= Logger.GetSawmill("mapsel"); // Заменить после теста
 
         _configurationManager.OnValueChanged(CCVars.GameMap, value =>
         {
