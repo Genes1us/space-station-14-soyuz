@@ -1,8 +1,9 @@
-// Мёртвый Космос, Союз-1, Licensed under custom terms with restrictions on public hosting and commercial use, full text: https://raw.githubusercontent.com/dead-space-server/space-station-14-soyuz/master/LICENSES/LICENSE.TXT
+﻿// Мёртвый Космос, Союз-1, Licensed under custom terms with restrictions on public hosting and commercial use, full text: https://raw.githubusercontent.com/dead-space-server/space-station-14-soyuz/master/LICENSES/LICENSE.TXT
 
 using System.Linq;
 using Content.Server.NPC.HTN;
 using Content.Shared.Body.Components;
+using Content.Shared.Body.Systems;
 using Content.Shared.Chemistry.Components;
 using Content.Shared.Chemistry.EntitySystems;
 using Content.Shared.Chemistry.Events;
@@ -15,28 +16,62 @@ using Content.Shared.Medical.Healing;
 using Content.Shared.Mobs;
 using Content.Shared.Mobs.Systems;
 using Content.Shared.Stacks;
+using System.Numerics;
+using Robust.Shared.Map;
 using Robust.Shared.Prototypes;
 
 namespace Content.Server.DeadSpace._Soyuz.MilitiaOperations;
 
 public sealed partial class MilitiaOperationSystem
 {
-    [Dependency] private readonly SharedSolutionContainerSystem _medicalSolutions = default!;
-    [Dependency] private readonly MobThresholdSystem _medicalThresholds = default!;
-    [Dependency] private readonly InjectorSystem _medicalInjectors = default!;
+    [Dependency] private SharedSolutionContainerSystem _medicalSolutions = default!;
+    [Dependency] private MobThresholdSystem _medicalThresholds = default!;
+    [Dependency] private InjectorSystem _medicalInjectors = default!;
+    [Dependency] private BloodstreamSystem _medicalBloodstream = default!;
+    private readonly Dictionary<EntityUid, HashSet<EntityUid>> _treatmentReservations = new();
     private static readonly ProtoId<ReagentPrototype> MilitiaMedicine = "Omnizine";
     private static readonly ProtoId<ReagentPrototype> MilitiaCombatMedicine = "Derytracine";
-    private static readonly ProtoId<ReagentPrototype>[] MilitiaMedicines = { MilitiaMedicine, MilitiaCombatMedicine };
+    private static readonly ProtoId<ReagentPrototype> MilitiaClottingMedicine = "TranexamicAcid";
+    private static readonly ProtoId<ReagentPrototype> MilitiaBloodMedicine = "Saline";
+    private static readonly ProtoId<ReagentPrototype>[] MilitiaMedicines =
+        { MilitiaMedicine, MilitiaCombatMedicine, MilitiaClottingMedicine, MilitiaBloodMedicine };
     private static readonly ProtoId<InjectorModePrototype> MilitiaInjectionMode = "HyposprayInjectMode";
     private static readonly ProtoId<InjectorModePrototype> MilitiaRefillMode = "HyposprayDynamicMode";
 
     private static bool IsMedicineSolution(Solution solution)
-        => solution.Volume > 0 && solution.GetTotalPrototypeQuantity(MilitiaMedicine) +
-            solution.GetTotalPrototypeQuantity(MilitiaCombatMedicine) == solution.Volume;
+    {
+        var recognized = FixedPoint2.Zero;
+        foreach (var reagent in MilitiaMedicines)
+            recognized += solution.GetTotalPrototypeQuantity(reagent);
+        return solution.Volume > 0 && recognized == solution.Volume;
+    }
 
-    private static bool MedicineUseful(ProtoId<ReagentPrototype> reagent, DamageableComponent damage)
-        => damage.TotalDamage > 0 && (reagent == MilitiaMedicine ||
+    private bool BloodDeficit(EntityUid patient)
+        => TryComp<BloodstreamComponent>(patient, out var blood) &&
+           _medicalBloodstream.GetBloodLevel((patient, blood)) < 1f;
+
+    private bool NeedsBloodMedicine(EntityUid patient)
+        => BloodDeficit(patient) || TryComp<BloodstreamComponent>(patient, out var blood) && blood.BleedAmount > 0;
+
+    private bool MedicineUseful(ProtoId<ReagentPrototype> reagent, EntityUid patient, DamageableComponent damage)
+    {
+        if (reagent == MilitiaClottingMedicine)
+            return TryComp<BloodstreamComponent>(patient, out var blood) && blood.BleedAmount > 0;
+        if (reagent == MilitiaBloodMedicine)
+            return BloodDeficit(patient);
+        return damage.TotalDamage > 0 && (reagent == MilitiaMedicine ||
             new[] { "Piercing", "Heat", "Cold", "Shock" }.Any(type => damage.Damage.DamageDict.TryGetValue(type, out var amount) && amount > 0));
+    }
+
+    private static bool InjectorAcceptsMedicine(InjectorComponent injector, Solution solution)
+    {
+        if (injector.ReagentWhitelist == null)
+            return true;
+        var allowed = FixedPoint2.Zero;
+        foreach (var reagent in injector.ReagentWhitelist)
+            allowed += solution.GetTotalPrototypeQuantity(reagent);
+        return allowed == solution.Volume;
+    }
 
     private static bool SupportsMedicalRefill(InjectorComponent injector)
     {
@@ -51,17 +86,18 @@ public sealed partial class MilitiaOperationSystem
     private bool FindMedicalRefill(EntityUid uid, MilitiaOperationActorComponent actor, out EntityUid injector, out EntityUid bottle)
     {
         injector = bottle = EntityUid.Invalid;
+        var pending = actor.Medic ? HasTriageWork(uid, actor) : NeedsBloodMedicine(uid);
         foreach (var item in actor.Treatments)
         {
             if (!OwnsItem(uid, item) || !TryComp<InjectorComponent>(item, out var component) ||
                 !SupportsMedicalRefill(component) ||
                 !_medicalSolutions.TryGetSolution(item, component.SolutionName, out _, out var solution) || solution.AvailableVolume < 5 ||
-                solution.Volume > 0 && !IsMedicineSolution(solution))
+                solution.Volume > 0 && !IsMedicineSolution(solution) || pending && solution.Volume >= 5)
                 continue;
             foreach (var supply in actor.MedicineBottles)
             {
                 if (!OwnsItem(uid, supply) || !_medicalSolutions.TryGetDrawableSolution(supply, out _, out var stock) || stock.Volume < 5 ||
-                    !IsMedicineSolution(stock))
+                    !IsMedicineSolution(stock) || !InjectorAcceptsMedicine(component, stock))
                     continue;
                 injector = item;
                 bottle = supply;
@@ -74,7 +110,7 @@ public sealed partial class MilitiaOperationSystem
     public bool NeedsMedicalRefill(EntityUid uid)
         => AvailableActor(uid, out var actor) && actor.Medic && actor.MedicalRefill == null &&
            actor.DoorPry == null && !actor.Patient.IsValid() && !ReceivingTreatment(uid) &&
-           _timing.CurTime >= actor.NextRefill && SafeForTreatment(uid) &&
+           _timing.CurTime >= actor.NextRefill && SafeForMedicalRefill(uid, actor) &&
            FindMedicalRefill(uid, actor, out var injector, out _) &&
            TryComp<InjectorComponent>(injector, out var component) &&
            _medicalSolutions.TryGetSolution(injector, component.SolutionName, out _, out var solution) &&
@@ -103,6 +139,7 @@ public sealed partial class MilitiaOperationSystem
             if (!_medicalInjectors.TrySetTransferAmount((injector, component), FixedPoint2.New(5)))
                 return;
             actor.MedicalRefill = refill;
+            _supportWork.Add(uid);
             committed = true;
         }
         catch (Exception exception) { _log.Error($"Militia medicine preparation failed for {uid}: {exception}"); }
@@ -111,14 +148,14 @@ public sealed partial class MilitiaOperationSystem
             if (!committed)
             {
                 actor.NextRefill = _timing.CurTime + TimeSpan.FromSeconds(2);
-                RestoreEquipment(uid, equipment.Items, equipment.ActiveHand, equipment.Wielded);
+                RestoreEquipment(uid, equipment.Items, equipment.ActiveHand, equipment.Wielded, activated: equipment.Activated);
             }
         }
     }
 
     public HTNOperatorStatus RefillMedicine(EntityUid uid)
     {
-        if (!AvailableActor(uid, out var actor) || actor.MedicalRefill is not { } refill || !SafeForTreatment(uid) ||
+        if (!AvailableActor(uid, out var actor) || actor.MedicalRefill is not { } refill || !SafeForMedicalRefill(uid, actor) ||
             !OwnsItem(uid, refill.Injector) || !OwnsItem(uid, refill.Bottle) ||
             _hands.GetActiveItem(uid) != refill.Injector || !_hands.IsHolding(uid, refill.Bottle, out _) ||
             !_blocker.CanInteract(uid, refill.Bottle) || !TryComp<InjectorComponent>(refill.Injector, out var injector) ||
@@ -134,11 +171,12 @@ public sealed partial class MilitiaOperationSystem
             if (status != DoAfterStatus.Finished || solution.Volume <= refill.Volume)
                 return HTNOperatorStatus.Failed;
         }
-        if (solution.Volume >= 5 && HasTriageWork(uid, actor))
+        if (solution.Volume >= 5 && (HasTriageWork(uid, actor) || NeedsBloodMedicine(uid)))
             return HTNOperatorStatus.Finished;
         if (solution.AvailableVolume < 5 || !_medicalSolutions.TryGetDrawableSolution(refill.Bottle, out _, out var stock) || stock.Volume < 5)
             return solution.Volume >= 5 ? HTNOperatorStatus.Finished : HTNOperatorStatus.Failed;
-        if (!IsMedicineSolution(stock) || solution.Volume > 0 && !IsMedicineSolution(solution) ||
+        if (!IsMedicineSolution(stock) || !InjectorAcceptsMedicine(injector, stock) ||
+            solution.Volume > 0 && !IsMedicineSolution(solution) ||
             !TryComp<DoAfterComponent>(uid, out var doAfter))
             return HTNOperatorStatus.Failed;
         var next = doAfter.NextId;
@@ -151,6 +189,9 @@ public sealed partial class MilitiaOperationSystem
         refill.DoAfter = next;
         return HTNOperatorStatus.Continuing;
     }
+
+    private bool SafeForMedicalRefill(EntityUid uid, MilitiaOperationActorComponent actor)
+        => !DirectContact(uid, actor) && SafeForTreatment(uid);
 
     public void EndMedicalRefill(EntityUid uid)
     {
@@ -165,30 +206,48 @@ public sealed partial class MilitiaOperationSystem
             var items = refill.Equipment.Items.Where(item => OwnsItem(uid, item.Item) &&
                 (item.Container.Owner == uid || OwnsItem(uid, item.Container.Owner))).ToList();
             RestoreEquipment(uid, items, refill.Equipment.ActiveHand,
-                refill.Equipment.Wielded.Where(item => items.Any(snapshot => snapshot.Item == item)).ToArray());
+                refill.Equipment.Wielded.Where(item => items.Any(snapshot => snapshot.Item == item)).ToArray(),
+                activated: refill.Equipment.Activated);
         }
     }
+
+    private bool NeedsTreatment(EntityUid uid, MilitiaOperationActorComponent actor, EntityUid patient, DamageableComponent damage)
+        => damage.TotalDamage >= actor.TreatmentThreshold || NeedsBloodMedicine(patient) ||
+           actor.Treatments.Any(item => OwnsItem(uid, item) && HasComp<HealingComponent>(item) && CanTreat(uid, item, patient, damage));
 
     public List<(EntityUid Patient, EntityUid Item)> TreatmentCandidates(EntityUid uid)
     {
         var result = new List<(EntityUid, EntityUid)>();
-        if (!AvailableActor(uid, out var actor) || actor.MedicalRefill != null || actor.Patient.IsValid() || actor.DoorPry != null || ReceivingTreatment(uid) || _timing.CurTime < actor.NextTreatment)
+        if (!AvailableActor(uid, out var actor) || actor.MedicalRefill != null || actor.Patient.IsValid() ||
+            actor.DoorPry != null || actor.Grenades.Length != 0 || actor.MedicWithdrawUntil > _timing.CurTime ||
+            _timing.CurTime < actor.NextTreatment || ReceivingTreatment(uid))
             return result;
-        if (!actor.Medic && NeedsMedic(uid, actor) && FindMedic(uid).IsValid())
-            return result;
-        var patients = new List<EntityUid>();
-        var query = EntityQueryEnumerator<MilitiaOperationActorComponent>();
-        while (query.MoveNext(out var patient, out _))
-            patients.Add(patient);
-        foreach (var patient in patients.OrderByDescending(p => TryComp<DamageableComponent>(p, out var damage) ? damage.TotalDamage : 0))
+        foreach (var patient in actor.UnreachablePatients.Keys.ToArray())
         {
-            if ((!actor.Medic && patient != uid) || !ValidPatient(uid, patient, actor) ||
-                !TryComp<DamageableComponent>(patient, out var damage) ||
-                damage.TotalDamage < actor.TreatmentThreshold &&
-                (!TryComp<BloodstreamComponent>(patient, out var blood) || blood.BleedAmount <= 0))
-                continue;
-            var bleeding = TryComp<BloodstreamComponent>(patient, out var bloodstream) && bloodstream.BleedAmount > 0;
-            foreach (var item in actor.Treatments.OrderBy(item => bleeding && HasComp<InjectorComponent>(item) ? 1 : 0))
+            if (actor.UnreachablePatients[patient] <= _timing.CurTime || !Exists(patient))
+                actor.UnreachablePatients.Remove(patient);
+        }
+        var patients = new List<(EntityUid Patient, DamageableComponent Damage)>();
+        if (!actor.Medic)
+        {
+            if (TryComp<DamageableComponent>(uid, out var damage))
+                AddPatient(uid, damage);
+        }
+        else
+        {
+            var query = EntityQueryEnumerator<MilitiaOperationActorComponent, DamageableComponent>();
+            while (query.MoveNext(out var patient, out _, out var damage))
+                AddPatient(patient, damage);
+        }
+        EntityUid[]? bleedingTreatments = null;
+        foreach (var (patient, damage) in patients.OrderByDescending(p => _mobs.IsCritical(p.Patient))
+                     .ThenByDescending(p => p.Patient == uid && NeedsMedic(uid, actor))
+                     .ThenByDescending(p => p.Damage.TotalDamage))
+        {
+            IEnumerable<EntityUid> treatments = NeedsBloodMedicine(patient)
+                ? bleedingTreatments ??= actor.Treatments.OrderBy(item => HasComp<InjectorComponent>(item) ? 0 : 1).ToArray()
+                : actor.Treatments;
+            foreach (var item in treatments)
             {
                 if (CanTreat(uid, item, patient, damage) && CanEquipOwnedItem(uid, actor, item, false, out _))
                 {
@@ -198,6 +257,13 @@ public sealed partial class MilitiaOperationSystem
             }
         }
         return result;
+
+        void AddPatient(EntityUid patient, DamageableComponent damage)
+        {
+            if ((!actor.UnreachablePatients.TryGetValue(patient, out var retry) || retry <= _timing.CurTime) &&
+                ValidPatient(uid, patient, actor) && NeedsTreatment(uid, actor, patient, damage))
+                patients.Add((patient, damage));
+        }
     }
 
     private bool CanTreat(EntityUid user, EntityUid item, EntityUid patient, DamageableComponent damage)
@@ -232,7 +298,7 @@ public sealed partial class MilitiaOperationSystem
             var current = chemicals.GetTotalPrototypeQuantity(reagent);
             if (current + quantity * 5 / medicine.Volume > (reagent == MilitiaCombatMedicine ? 15 : 10))
                 return false;
-            useful |= current < 2 && MedicineUseful(reagent, damage);
+            useful |= current < 2 && MedicineUseful(reagent, patient, damage);
         }
         if (!useful)
             return false;
@@ -245,10 +311,12 @@ public sealed partial class MilitiaOperationSystem
     {
         if (actor.Treatments.Any(item => OwnsItem(uid, item) && CanTreat(uid, item, patient, damage)))
             return true;
-        var injector = actor.Treatments.FirstOrDefault(item => OwnsItem(uid, item) && HasComp<InjectorComponent>(item));
-        return actor.Medic && injector.IsValid() && actor.MedicineBottles.Any(item => OwnsItem(uid, item) &&
-            _medicalSolutions.TryGetDrawableSolution(item, out _, out var stock) && stock.Volume >= 5 &&
-            IsMedicineSolution(stock) && CanReceiveMedicine(uid, injector, patient, stock, damage));
+        return actor.Medic && actor.Treatments.Any(injector => OwnsItem(uid, injector) &&
+            TryComp<InjectorComponent>(injector, out var component) && SupportsMedicalRefill(component) &&
+            actor.MedicineBottles.Any(item => OwnsItem(uid, item) &&
+                _medicalSolutions.TryGetDrawableSolution(item, out _, out var stock) && stock.Volume >= 5 &&
+                IsMedicineSolution(stock) && InjectorAcceptsMedicine(component, stock) &&
+                CanReceiveMedicine(uid, injector, patient, stock, damage)));
     }
 
     private bool NeedsMedic(EntityUid uid, MilitiaOperationActorComponent actor)
@@ -261,29 +329,61 @@ public sealed partial class MilitiaOperationSystem
         return damage.TotalDamage >= actor.TreatmentThreshold;
     }
 
-    private EntityUid FindMedic(EntityUid uid)
+    public void RejectTreatmentPath(EntityUid uid, EntityUid patient)
     {
-        if (!TryComp<DamageableComponent>(uid, out var damage))
+        if (TryComp<MilitiaOperationActorComponent>(uid, out var actor))
+            actor.UnreachablePatients[patient] = _timing.CurTime + TimeSpan.FromSeconds(5);
+    }
+
+    private EntityUid FindMedic(EntityUid uid, List<EntityUid>? candidates = null)
+    {
+        if (!TryComp<DamageableComponent>(uid, out var damage) || !TryComp<MilitiaOperationActorComponent>(uid, out var actor))
             return EntityUid.Invalid;
         var nearest = EntityUid.Invalid;
         var distance = float.PositiveInfinity;
-        var medics = EntityQueryEnumerator<MilitiaOperationActorComponent>();
-        while (medics.MoveNext(out var other, out var medic))
+        var origin = _transform.GetMapCoordinates(uid);
+        if (candidates != null)
         {
-            if (other == uid || !medic.Medic || !SquadMember(other) || EntityManager.IsQueuedForDeletion(other) || !_mobs.IsAlive(other) ||
+            foreach (var other in candidates)
+            {
+                if (TryComp<MilitiaOperationActorComponent>(other, out var medic))
+                    ConsiderMedic(other, medic);
+            }
+        }
+        else
+        {
+            var medics = EntityQueryEnumerator<MilitiaOperationActorComponent>();
+            while (medics.MoveNext(out var other, out var medic))
+                ConsiderMedic(other, medic);
+        }
+
+        return nearest;
+
+        void ConsiderMedic(EntityUid other, MilitiaOperationActorComponent medic)
+        {
+            if (other == uid || !medic.Medic || Transform(other).MapID != origin.MapId || !SameOperation(uid, other) ||
+                !SquadMember(other) || EntityManager.IsQueuedForDeletion(other) || !_mobs.IsAlive(other) ||
+                actor.UnreachableMedics.TryGetValue(other, out var retry) && retry > _timing.CurTime ||
                 TryComp<StaminaComponent>(other, out var stamina) && stamina.Critical ||
                 !_blocker.CanMove(other) || !_blocker.CanInteract(other, uid) ||
-                !SameOperation(uid, other) || Transform(uid).MapID != Transform(other).MapID ||
-                !OnDefensiveGrid(uid, Transform(other).Coordinates) ||
-                !HasTreatment(other, medic, uid, damage))
-                continue;
-            var squared = System.Numerics.Vector2.DistanceSquared(_transform.GetWorldPosition(uid), _transform.GetWorldPosition(other));
-            if (squared >= distance)
-                continue;
+                !OnDefensiveGrid(uid, Transform(other).Coordinates))
+                return;
+            var squared = Vector2.DistanceSquared(origin.Position, _transform.GetWorldPosition(other));
+            if (squared >= distance || !HasTreatment(other, medic, uid, damage))
+                return;
             nearest = other;
             distance = squared;
         }
-        return nearest;
+    }
+
+    public void RejectUnreachableMedic(EntityUid uid, MilitiaSquadOrder order)
+    {
+        if (order.Task != MilitiaSquadTask.SeekMedic || !AvailableActor(uid, out var actor) ||
+            !ReferenceEquals(actor.SquadOrder, order))
+            return;
+        actor.UnreachableMedics[order.Target] = _timing.CurTime + TimeSpan.FromSeconds(10);
+        actor.SquadOrder = null;
+        _urgentSquadOrders.Add(uid);
     }
 
     private bool InTreatmentArea(EntityUid uid, EntityUid patient, MilitiaOperationActorComponent actor)
@@ -294,22 +394,65 @@ public sealed partial class MilitiaOperationSystem
             System.Numerics.Vector2.DistanceSquared(_transform.ToMapCoordinates(actor.DefensivePosition).Position,
                 _transform.GetWorldPosition(patient)) <= actor.DefensiveRange * actor.DefensiveRange);
 
+    private MilitiaSquadOrder? PlanMedicWithdrawal(EntityUid uid, MilitiaOperationActorComponent actor,
+        EntityUid[] group, MilitiaSquadContact[] contacts, List<MapCoordinates> occupied)
+    {
+        if (actor.SquadOrder is { Task: MilitiaSquadTask.MedicWithdraw } current && current.Until > _timing.CurTime &&
+            ValidMedicWithdrawal(uid, current) && current.Positions.Any(position => SquadPositionAvailable(uid, position)))
+            return current;
+
+        var origin = _transform.GetWorldPosition(uid);
+        var source = RecentDamageThreat(uid, actor);
+        var bestScore = float.PositiveInfinity;
+        var ally = EntityUid.Invalid;
+        foreach (var other in group)
+        {
+            if (other == uid || !SquadMember(other) || !OnDefensiveGrid(uid, Transform(other).Coordinates))
+                continue;
+            var position = _transform.GetWorldPosition(other);
+            var distance = Vector2.DistanceSquared(position, origin);
+            if (distance < 2.25f || source is { } threat &&
+                Vector2.DistanceSquared(position, threat.Position) < Vector2.DistanceSquared(origin, threat.Position))
+                continue;
+            var score = distance + (Comp<MilitiaOperationActorComponent>(other).ExposedToThreat ? 64f : 0f);
+            if (score >= bestScore)
+                continue;
+            bestScore = score;
+            ally = other;
+        }
+
+        if (!ally.IsValid())
+            return null;
+        var positions = SquadPositions(uid, actor, MilitiaSquadTask.MedicWithdraw, Transform(ally).Coordinates, occupied, group);
+        return positions.Length > 0
+            ? new MilitiaSquadOrder(ally, positions, MilitiaSquadTask.MedicWithdraw, _timing.CurTime + TimeSpan.FromSeconds(4), contacts)
+            : null;
+    }
+
+    private bool ValidMedicWithdrawal(EntityUid uid, MilitiaSquadOrder order)
+        => Comp<MilitiaOperationActorComponent>(uid).MedicWithdrawUntil > _timing.CurTime &&
+           SquadMember(order.Target) && SameOperation(uid, order.Target) && OnDefensiveGrid(uid, Transform(order.Target).Coordinates);
+
     private bool ValidPatient(EntityUid uid, EntityUid patient, MilitiaOperationActorComponent actor)
     {
         if (!Exists(patient) || TerminatingOrDeleted(patient) || _mobs.IsDead(patient) || HasPlayerMind(patient) ||
             MetaData(uid).EntityPaused || MetaData(patient).EntityPaused ||
+            !TryComp<MilitiaOperationActorComponent>(patient, out var patientActor) || !SameOperation(uid, patient) ||
+            (!actor.Medic && patient != uid) || !InTreatmentArea(uid, patient, actor) ||
             !TryComp<HTNComponent>(uid, out var medicHtn) || !medicHtn.Enabled ||
-            !TryComp<HTNComponent>(patient, out var patientHtn) || !patientHtn.Enabled ||
-            !SafeForTreatment(uid) || !SafeForTreatment(patient) ||
-            !HasComp<MilitiaOperationActorComponent>(patient) ||
-            !SameOperation(uid, patient) ||
-            (!actor.Medic && patient != uid) || !InTreatmentArea(uid, patient, actor))
+            !_mobs.IsCritical(patient) && (!TryComp<HTNComponent>(patient, out var patientHtn) || !patientHtn.Enabled) ||
+            (actor.Grenades.Length != 0 || patientActor.Grenades.Length != 0) || _equipmentContainers.IsEntityInContainer(patient) ||
+            actor.MedicWithdrawUntil > _timing.CurTime || uid == patient && !SafeForTreatment(uid))
             return false;
-        var medics = EntityQueryEnumerator<MilitiaOperationActorComponent>();
-        while (medics.MoveNext(out var other, out var otherActor))
+        if (_treatmentReservations.TryGetValue(patient, out var medics))
         {
-            if (other != uid && otherActor.Patient == patient && AvailableActor(other, out _))
-                return false;
+            foreach (var other in medics)
+            {
+                if (other != uid && AvailableActor(other, out var otherActor) && !MetaData(other).EntityPaused && otherActor.Patient == patient &&
+                    !(actor.Medic && other == patient) &&
+                    !(uid == patient && actor.Patient == uid && otherActor.Medic))
+                    return false;
+            }
         }
         return true;
     }
@@ -320,7 +463,7 @@ public sealed partial class MilitiaOperationSystem
         TryComp<MilitiaOperationEnemyComponent>(patient, out var target);
         return owner == null || owner.Operation == Guid.Empty
             ? target == null || target.Operation == Guid.Empty
-            : target != null && owner.Station == target.Station && owner.Operation == target.Operation && IsActive(owner.Station, owner.Operation);
+            : target != null && owner.Controller == target.Controller && owner.Operation == target.Operation && IsActive(owner.Controller, owner.Operation);
     }
 
     public bool SelectTreatment(EntityUid uid, EntityUid patient, EntityUid item, MilitiaTreatmentPath path)
@@ -330,17 +473,22 @@ public sealed partial class MilitiaOperationSystem
             !CanTreat(uid, item, patient, damage) || !EquipOwnedItem(uid, actor, item, false))
             return false;
         actor.Patient = patient;
+        _supportWork.Add(uid);
         actor.Treatment = item;
         actor.TreatmentPath = path;
         actor.SquadRouteIndex = 0;
         var committed = false;
         try
         {
+            if (!_treatmentReservations.TryGetValue(patient, out var medics))
+                _treatmentReservations[patient] = medics = new HashSet<EntityUid>();
+            medics.Add(uid);
             EndGuard(uid);
+            _steering.Unregister(uid);
             if (patient != uid)
             {
-                Comp<MilitiaOperationActorComponent>(patient).TreatingMedic = uid;
-                InterruptActor(patient);
+                var target = Comp<MilitiaOperationActorComponent>(patient);
+                target.TreatingMedic = uid;
             }
             committed = AvailableActor(uid, out _) && TreatmentPathSafe(uid, patient, path) && OwnsItem(uid, item);
             return committed;
@@ -356,6 +504,10 @@ public sealed partial class MilitiaOperationSystem
     {
         if (!AvailableActor(uid, out var actor))
             return HTNOperatorStatus.Failed;
+        if (actor.Patient != uid && !HasComp<InjectorComponent>(actor.Treatment) &&
+            TryComp<MilitiaOperationActorComponent>(actor.Patient, out var target) && target.Patient == actor.Patient)
+            return ValidPatient(uid, actor.Patient, actor) && _interaction.InRangeUnobstructed(uid, actor.Patient)
+                ? HTNOperatorStatus.Continuing : HTNOperatorStatus.Failed;
         if (actor.HealingDoAfter is { } current)
         {
             var status = _doAfter.GetStatus(uid, current, null);
@@ -376,6 +528,9 @@ public sealed partial class MilitiaOperationSystem
             _medicalSolutions.TryGetSolution(actor.Treatment, injector.SolutionName, out _, out var medicine) ? medicine : null;
         if (injector != null && !_medicalInjectors.TrySetTransferAmount((actor.Treatment, injector), FixedPoint2.New(5)))
             return HTNOperatorStatus.Failed;
+        if (uid != actor.Patient && !_mobs.IsCritical(actor.Patient) &&
+            TryComp<MilitiaOperationActorComponent>(actor.Patient, out var patient) && patient.Patient != actor.Patient)
+            InterruptActor(actor.Patient);
         var volume = solution?.Volume;
         _combat.SetInCombatMode(uid, false);
         if (uid == actor.Patient)
@@ -395,7 +550,14 @@ public sealed partial class MilitiaOperationSystem
         if (!TryComp<MilitiaOperationActorComponent>(uid, out var actor) ||
             !actor.Patient.IsValid() && !actor.Treatment.IsValid() && actor.HealingDoAfter == null)
             return;
+        _squadHostileQueries.Clear();
         var patient = actor.Patient;
+        if (_treatmentReservations.TryGetValue(patient, out var medics))
+        {
+            medics.Remove(uid);
+            if (medics.Count == 0)
+                _treatmentReservations.Remove(patient);
+        }
         var healing = actor.HealingDoAfter;
         actor.HealingDoAfter = null;
         actor.Patient = EntityUid.Invalid;
@@ -415,7 +577,7 @@ public sealed partial class MilitiaOperationSystem
             if (patient != uid && TryComp<MilitiaOperationActorComponent>(patient, out var target) && target.TreatingMedic == uid)
             {
                 target.TreatingMedic = EntityUid.Invalid;
-                if (!TerminatingOrDeleted(patient))
+                if (!TerminatingOrDeleted(patient) && !_mobs.IsIncapacitated(patient) && target.Patient != patient)
                     InterruptActor(patient);
             }
             if (!TerminatingOrDeleted(uid) && !MetaData(uid).EntityPaused)
