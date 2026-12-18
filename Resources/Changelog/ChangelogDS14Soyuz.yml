@@ -2510,3 +2510,16 @@ Entries:
     message: Броски гранат в окно.
   - type: Fix
     message: Время реакции ботов.
+- id: 234
+  author: Genes1us
+  time: '2026-12-18T15:05:56.455383+00:00'
+  pr: 592
+  changes:
+  - type: Add
+    message: Попытка починить
+  - type: Remove
+    message: Дискорд чейнджлог
+  - type: Tweak
+    message: После апстрима
+  - type: Fix
+    message: Да
